@@ -8,9 +8,13 @@ import argparse
 import threading  # leave it
 import re
 import subprocess
+import time
+import traceback
+import copy
 
 from enum import Enum
-from typing import Dict, Generator, List, Union
+from typing import Dict, Generator, List, Union, DefaultDict
+from collections import defaultdict
 
 from scapy.layers.dot11 import RadioTap, Dot11Elt, Dot11Beacon, Dot11ProbeResp, Dot11ReassoResp, Dot11AssoResp, \
     Dot11QoS, Dot11Deauth, Dot11
@@ -20,30 +24,145 @@ logging.getLogger("scapy.runtime").setLevel(logging.ERROR)  # suppress warnings
 from scapy.all import *
 from time import sleep
 
-try:
-    from .utils import *
-except ImportError:
-    from utils import *
-
 conf.verb = 0
+
+# ============================================================================
+# ============================ utils/output_manager.py =======================
+# ============================================================================
+
+_DEVNULL = open(os.devnull, "w")
+_ORIG_STDOUT = sys.stdout
+_CLEAR_LINE = "\x1b[1A\x1b[2K"
+DELIM = 80 * "="
+
+RESET = '\033[0m'
+BOLD = '\033[1m'
+RED = '\033[31m'
+GREEN = '\033[32m'
+YELLOW = "\033[1;33m"
+BLUE = '\033[34m'
+
+
+def invalidate_print():
+    global _DEVNULL
+    sys.stdout = _DEVNULL
+
+
+def restore_print():
+    global _ORIG_STDOUT
+    sys.stdout = _ORIG_STDOUT
+
+
+def printf(text, end="\n"):
+    global _ORIG_STDOUT, _DEVNULL
+    sys.stdout = _ORIG_STDOUT
+    print(text, end=end)
+    sys.stdout = _DEVNULL
+
+
+def clear_line(lines=1):
+    printf(lines * _CLEAR_LINE)
+
+
+def print_error(text):
+    printf(f"[{BOLD}{RED}!{RESET}] {text}")
+
+
+def print_info(text, end="\n"):
+    printf(f"[{BOLD}{BLUE}*{RESET}] {text}", end=end)
+
+
+def print_input(text):
+    return input(printf(f"[{BOLD}{GREEN}<{RESET}] {text} "))
+
+
+def print_cmd(text):
+    printf(f"[{BOLD}{GREEN}>{RESET}] {text}")
+
+
+def print_debug(text):
+    printf(f"[{BOLD}{YELLOW}~{RESET}] {text}")
+
+
+LOGO_SHAPE = r"""
+{BOLD}{RED} __      __ {RESET}__  _____ __         {BOLD}{RED}_________{RESET}                         __   __     
+{BOLD}{RED}/  \    /  \{RESET}__|/ ____\__|        {BOLD}{RED}\    __  \{RESET}  _____ ______   __ ___/  |_|  |__  
+{BOLD}{RED}\   \/\/   /{RESET}  \   __\|  |  ______ {BOLD}{RED}|  |  \  \{RESET}/ ___ \\  __ \ |  |  \   __|  |  \ 
+{BOLD}{RED} \        /{RESET}|  ||  |  |  | /_____/ {BOLD}{RED}|  |__/  /{RESET}\  ___/| |__\ \|  |  /|  | |   Y  \
+{BOLD}{RED}  \__/\__/ {RESET}|__||__|  |__|        {BOLD}{RED} |_______/{RESET}  \____/|______/ ____/ |__| |___|__/ 
+"""
+
+BANNER = LOGO_SHAPE.format(
+    BOLD=BOLD,
+    RED=RED,
+    RESET=RESET
+)
+
+# ============================================================================
+# ============================ utils/misc_helpers.py =========================
+# ============================================================================
+
+
+def get_time():
+    return int(time.time())
+
+# ============================================================================
+# ============================ utils/net_definitions.py ======================
+# ============================================================================
+
+
+BD_MACADDR = "ff:ff:ff:ff:ff:ff"
+
+
+class BandType(Enum):
+    T_24GHZ = "24GHZ"
+    T_50GHZ = "50GHZ"
+
+
+class SSID:
+    def __init__(self,
+                 name: str,
+                 mac_addr: str,
+                 band_type: BandType):
+        self.name = name
+        self.mac_addr = mac_addr
+        self.clients = list()
+
+        self._band_type = band_type
+        self._channel_list = list()
+
+    def add_channel(self, ch: int):
+        self._channel_list.append(ch)
+        self._channel_list = sorted(self._channel_list)
+
+    def add_client(self, mac_addr: str):
+        self.clients.append(mac_addr)
+
+    @property
+    def channel(self) -> int:  # return optimal channel
+        return self._channel_list[len(self._channel_list) // 2] \
+            if len(self._channel_list) > 1 \
+            else self._channel_list[0]
+
+
+def frequency_to_channel(freq: int) -> int:
+    if freq == 2484:
+        return 14
+    if 2412 <= freq <= 2472:
+        return (freq - 2407) // 5
+    if 5000 <= freq <= 5900:
+        return (freq - 5000) // 5
+    raise ValueError(f"Unsupported WiFi frequency -> {freq}")
+
+# ============================================================================
+# ============================ main ==========================================
+# ============================================================================
 
 
 class ScanBand(Enum):
     ALL = "all"
     T_24GHZ = "2.4 GHz"
     T_50GHZ = "5 GHz"
-
-
-#   --------------------------------------------------------------------------------------------------------------------
-#   ....................................................................................................................
-#   .....................__      __ __  _____ __         _________                          __   __ ....................
-#   ..................../  \    /  \__|/ ____\__|        \    __  \   ____  _____    __ ___/  |_|  |__..................
-#   ....................\   \/\/   /  \   __\|  |  ______ |  |  \  \/ ___ \ \  __ \ |  |  \   __|  |  \.................
-#   .....................\        /|  ||  |  |  | /_____/ |  |__/  /\  ___/ | |__\ \|  |  /|  | |   Y  \................
-#   ......................\__/\__/ |__||__|  |__|         |_______/  \_____/_______/ ____/ |__| |___|__/................
-#   ....................................................................................................................
-#   Ⓒ by https://github.com/flashnuke Ⓒ................................................................................
-#   --------------------------------------------------------------------------------------------------------------------
 
 
 class Interceptor:
